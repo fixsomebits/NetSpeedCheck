@@ -1,0 +1,422 @@
+﻿; SPDX-License-Identifier: GPL-3.0-or-later
+; Copyright (C) 2026 Markus Debus
+;
+; NetSpeedCheck – self test without network:
+;   * parsing of iperf3 JSON (TCP, UDP, errors) and DiskSpd text (success, errors)
+;   * number formatting, rating, command lines
+;   * chart (PNG), HTML report, text summary, CSV export/import
+;   * target/address family helpers, firewall helpers, all languages (complete and up to date)
+; Usage: AutoIt3.exe tests\NSC_Tests.au3   – result in tests\output\test_result.txt
+
+#include <FileConstants.au3>
+#include "..\include\NSC_Globals.au3"
+#include "..\include\NSC_Util.au3"
+#include "..\include\NSC_Settings.au3"
+#include "..\include\NSC_Rating.au3"
+#include "..\include\NSC_IPerf.au3"
+#include "..\include\NSC_DiskSpd.au3"
+#include "..\include\NSC_Chart.au3"
+#include "..\include\NSC_History.au3"
+#include "..\include\NSC_Report.au3"
+#include "..\include\NSC_Lang.au3"
+#include "..\include\NSC_Runner.au3"
+#include "..\include\NSC_Firewall.au3"
+
+Opt("MustDeclareVars", 1)
+
+Global $g_iTestOk = 0, $g_iFail = 0
+Global $g_sOutDir = @ScriptDir & "\output"
+Global $g_sResult = ""
+
+DirCreate($g_sOutDir)
+_Cfg_Init()
+_Lang_Init("de")
+_Cfg_Reset()
+_CfgSet("General.Profile", "standard")
+_Check("Default expectation 1 Gbit/s", _Cfg("General.ExpectedLink"), "1000")
+_Check("Default: no temporary drive letter", _Cfg("DiskSpd.MapDrive"), "0")
+_Check("iperf3 off by default", _CfgBool("General.DoIperf"), False)
+_CfgSet("General.ExpectedLink", 0) ; the following tests check the automatic detection
+
+; --- formatting ---------------------------------------------------------
+_Check("FmtNum 1234567.891", _FmtNum(1234567.891, 2), "1.234.567,89")
+_Check("FmtNum -5", _FmtNum(-5, 0), "-5")
+_Check("FmtRate 940.26", _FmtRate(940.26), "940 Mbit/s")
+_Check("FmtRate 9412", _FmtRate(9412), "9,41 Gbit/s")
+_Check("FmtRate 45.67", _FmtRate(45.67), "45,7 Mbit/s")
+_Check("FmtRate 10", _FmtRate(10), "10 Mbit/s")
+_Check("FmtMBps 940", _FmtMBps(940), "118 MB/s")
+_Check("FmtDuration 75", _FmtDuration(75), "1:15")
+_Check("FmtTime", _FmtTime("2026-12-06 10:15:30"), "06.12.2026 10:15")
+_Check("NumParse comma", _NumParse("12,5"), 12.5)
+_Check("SafeFileName", _SafeFileName("\\nas01\daten test"), "nas01_daten_test")
+
+; --- iperf3 -------------------------------------------------------------
+Global $a = _IPerf_Parse(_ReadSample("iperf_tcp.json"), False)
+_Check("iperf TCP ok", $a[0], True)
+_Check("iperf TCP Mbit", Round($a[1], 2), 940.26)
+_Check("iperf TCP Retransmits", $a[2], 3)
+_Check("iperf TCP Sender", Round($a[6], 2), 942.01)
+_Check("iperf Version", $a[7], "iperf 3.17.1")
+$a = _IPerf_Parse(_ReadSample("iperf_udp.json"), True)
+_Check("iperf UDP ok", $a[0], True)
+_Check("iperf UDP Mbit", Round($a[1], 2), 99.99)
+_Check("iperf UDP Jitter", $a[3], 0.0412)
+_Check("iperf UDP loss", $a[4], 0.139)
+$a = _IPerf_Parse(_ReadSample("iperf_error.json"), False)
+_Check("iperf error ok=False", $a[0], False)
+_Check("iperf error text", StringLeft($a[5], 26), "unable to connect to serve")
+_Check("iperf connection error detected", _IPerf_IsConnError($a[5]), True)
+_Check("iperf FriendlyError", StringLeft(_IPerf_FriendlyError($a[5], "nas01", 5201), 46), "Gerät nas01 erreichbar, aber auf Port 5201 lau")
+$a = _IPerf_Parse("", False)
+_Check("iperf empty", $a[0], False)
+_CfgSet("IPerf.Streams", 4)
+_Check("iperf Args TCP", _IPerf_BuildArgs("nas01", True), "-c nas01 -p 5201 -t 10 -O 2 -P 4 -R --connect-timeout 3000 -J")
+_CfgSet("IPerf.Protocol", "UDP")
+_Check("iperf Args UDP", _IPerf_BuildArgs("nas01", False), "-c nas01 -p 5201 -t 10 -O 2 -P 4 -u -b 250M --connect-timeout 3000 -J")
+_CfgSet("IPerf.Protocol", "TCP")
+
+; --- DiskSpd ------------------------------------------------------------
+$a = _DiskSpd_Parse(_ReadSample("diskspd_seqread.txt"))
+_Check("DiskSpd ok", $a[0], True)
+_Check("DiskSpd MiB/s", $a[1], 111.6)
+_Check("DiskSpd IOPS", $a[2], 111.6)
+_Check("DiskSpd latency", $a[3], 71.634)
+_Check("DiskSpd std dev", $a[4], 10.217)
+$a = _DiskSpd_Parse(_ReadSample("diskspd_error.txt"))
+_Check("DiskSpd error ok=False", $a[0], False)
+_Check("DiskSpd error text", StringLeft($a[5], 19), "Error opening file:")
+_Check("DiskSpd Args SeqWrite", _DiskSpd_BuildArgs("Z:\t.dat", $DT_SEQWRITE, True), '-c4096M -d20 -W5 -b1024K -o8 -t1 -s -w100 -Sh -Z2048K -L "Z:\t.dat"')
+_Check("DiskSpd Args RndRead", _DiskSpd_BuildArgs("Z:\t.dat", $DT_RNDREAD, False), '-d20 -W5 -b4K -o32 -t4 -r -w0 -Sh -L "Z:\t.dat"')
+_CfgSet("General.Profile", "quick")
+_Check("Profile quick overrides duration", _CfgEffInt("DiskSpd.Duration"), 10)
+_CfgSet("General.Profile", "standard")
+
+; --- sample measurement ------------------------------------------------
+_RunReset()
+_RunSet("RunID", "20261206101530")
+_RunSet("Time", "2026-12-06 10:15:30")
+_RunSet("Computer", "PC01")
+_RunSet("Host", "nas01")
+_RunSet("IP", "192.168.10.5")
+_RunSet("Share", "\\nas01\daten\test")
+_RunSet("LinkMbit", 1000)
+_RunSet("LinkName", "Intel(R) Ethernet Connection I219-V (Ethernet)")
+_RunSet("Profile", "Standard")
+_RunSet("Status", "done")
+_RunSet("Duration", 187)
+_Res_Clear()
+_Res_Add($KIND_PING, "Ping / Latenz", "Ping", 0, 0, 0.6, 0, 2, 0, 10, "min < 1 ms / max 2,0 ms · Verlust 0 % (10/10)", True, "", "Ping 192.168.10.5")
+_Res_Add($KIND_NET, "Netzwerk Upload (dieser PC → Gerät)", "Upload (iperf3)", 940.26, 0, 0, 3, -1, -1, 0, "Retransmits: 3 · 4 Stream(s) · 10 s", True, "", "iperf3 -c nas01 -J")
+_Res_Add($KIND_NET, "Netzwerk Download (Gerät → dieser PC)", "Download (iperf3)", 611.4, 0, 0, 1520, -1, -1, 1, "Retransmits: 1.520 · 4 Stream(s) · 10 s", True, "", "iperf3 -c nas01 -R -J")
+_Res_Add($KIND_DISK, "Freigabe: Sequenziell schreiben (1M-Blöcke)", "Seq. Schreiben (1M)", 102.5 * $MIBPS_TO_MBIT, 102.5, 77.9, 102.5, 9.1, 1024, $DT_SEQWRITE, "102 IOPS · Ø Latenz 77,9 ms", True, "", "diskspd -w100")
+_Res_Add($KIND_DISK, "Freigabe: Sequenziell lesen (1M-Blöcke)", "Seq. Lesen (1M)", 111.6 * $MIBPS_TO_MBIT, 111.6, 71.6, 111.6, 10.2, 1024, $DT_SEQREAD, "112 IOPS · Ø Latenz 71,6 ms", True, "", "diskspd -w0")
+_Res_Add($KIND_DISK, "Freigabe: Zufällig lesen (4K-Blöcke)", "Zufällig Lesen (4K)", 38.2 * $MIBPS_TO_MBIT, 9779, 13.1, 38.2, 4.4, 4, $DT_RNDREAD, "9.779 IOPS · Ø Latenz 13,1 ms", True, "", "diskspd -r")
+_Res_Add($KIND_DISK, "Freigabe: Zufällig schreiben (4K-Blöcke)", "Zufällig Schreiben (4K)", 0, 0, -1, 0, -1, 4, $DT_RNDWRITE, "", False, "Zugriff verweigert – Schreibrechte auf dem Zielordner prüfen.", "diskspd -r -w100")
+_Rate_ComputeExpected()
+
+; unreachable iperf3 server = note, not an error
+_Res_Add($KIND_NET, "Netzwerk Upload", "Upload (iperf3)", 0, 0, 0, -1, -1, -1, 0, "", False, "Kein iperf3-Server auf nas01:5201 erreichbar – Netzwerkdurchsatz nicht gemessen.", "", $SKIP_NOSERVER)
+_Check("Skip is not an error", _Res_IsError(UBound($g_aResults) - 1), False)
+Global $aNS = _Rate_Notes()
+_Check("Skip note present", StringLeft($aNS[0], 20), "Kein iperf3-Server a")
+_Check("Error count without skip", StringLeft($aNS[1], 22), "1 Messung(en) fehlgesc")
+_GDIPlus_Startup()
+_Chart_Init()
+_Check("PNG with skip", _Chart_SavePng($g_sOutDir & "\chart_skip.png", 636, 620), True)
+_GDIPlus_Shutdown()
+ReDim $g_aResults[UBound($g_aResults) - 1][$R_COUNT]
+
+_Check("Expectation = adapter", _Rate_Expected(), 1000)
+_Check("Source", _RunGet("ExpectedSrc"), "adapter")
+_Check("Source text", _Rate_ExpSrcText(), "lokaler Adapter")
+_Check("Percent upload", Round(_Rate_Percent(940.26)), 99)
+_Check("Percent 949.5 (SMB over gigabit) -> 100", Round(_Rate_Percent(949.5)), 100)
+_Check("Percent 990 (up to 105 %) -> 100", Round(_Rate_Percent(990)), 100)
+_Check("Percent 1050 -> real value", Round(_Rate_Percent(1050)), 111)
+_Check("Rating upload", _Rate_ForResult(1), $RATE_EXCELLENT)
+_Check("Rating download (611 = 65 %)", _Rate_ForResult(2), $RATE_GOOD)
+_Check("Rating seq. read (936 = 100 %)", _Rate_ForResult(4), $RATE_EXCELLENT)
+_Check("Random without rating", _Rate_ForResult(5), $RATE_NONE)
+_Check("Headline = upload", _Rate_HeadlineIndex(), 1)
+_Check("Level 940", _Rate_ClassText(940.26), "Gigabit-Ethernet erreicht – 40 % von 2,5 Gbit/s")
+_Check("Level 45", _Rate_ClassText(45), "Ethernet erreicht – 47 % von 100 Mbit/s")
+Global $aN = _Rate_Notes()
+_Check("Notes present (error, asymmetry, retransmits)", UBound($aN) >= 3, True)
+For $i = 0 To UBound($aN) - 1
+    _Out("   Note: " & $aN[$i])
+Next
+
+; reference levels incl. 7.5 and 40 Gbit/s
+Global $aRefsT = _Rate_Refs()
+_Check("Reference levels with multi-gig", UBound($aRefsT), 8)
+_CfgSet("General.ShowMultiGig", 0)
+$aRefsT = _Rate_Refs()
+_Check("Reference levels without multi-gig", UBound($aRefsT), 5)
+_CfgSet("General.ShowMultiGig", 1)
+_Check("Level 5000", _Rate_ClassText(5000), "5-Gigabit-Ethernet erreicht – 70 % von 7,5 Gbit/s")
+_Check("Level 9400", _Rate_ClassText(9400), "10-Gigabit-Ethernet erreicht – 25 % von 40 Gbit/s")
+_Check("Level 38000", _Rate_ClassText(38000), "40-Gigabit-Ethernet erreicht")
+
+; bottleneck detection: 10 Gbit/s adapter, measured 949 Mbit/s -> 1 Gbit/s segment
+_RunSet("LinkMbit", 10000)
+_Rate_ComputeExpected()
+_Check("Bottleneck 1 Gbit/s detected", _Rate_Bottleneck(), 1000)
+Global $aNB = _Rate_Notes()
+_Check("Bottleneck note first", StringLeft($aNB[0], 49), "Die Messwerte entsprechen ziemlich genau 1 Gbit/s")
+_RunSet("LinkMbit", 1000)
+_Rate_ComputeExpected()
+_Check("No bottleneck with matching expectation", _Rate_Bottleneck(), 0)
+
+; tool search: tools\iperf3\ takes precedence over tools\
+DirCreate(@ScriptDir & "\tools\iperf3")
+FileWrite(@ScriptDir & "\tools\iperf3.exe", "x")
+FileWrite(@ScriptDir & "\tools\iperf3\iperf3.exe", "x")
+_Check("Search prefers tools\iperf3", _FindTool("", "iperf3.exe"), @ScriptDir & "\tools\iperf3\iperf3.exe")
+FileDelete(@ScriptDir & "\tools\iperf3\iperf3.exe")
+_Check("Search fallback tools\", _FindTool("", "iperf3.exe"), @ScriptDir & "\tools\iperf3.exe")
+DirCreate(@ScriptDir & "\tools\diskspd\amd64")
+FileWrite(@ScriptDir & "\tools\diskspd\amd64\diskspd.exe", "x")
+_Check("Search tools\diskspd\amd64", _FindTool("", "diskspd.exe"), @ScriptDir & "\tools\diskspd\amd64\diskspd.exe")
+DirRemove(@ScriptDir & "\tools", 1)
+
+; estimate without adapter
+Global $fSaveLink = _RunGet("LinkMbit")
+_RunSet("LinkMbit", 0)
+_Rate_ComputeExpected()
+_Check("Expectation estimated", _Rate_Expected(), 1000)
+_RunSet("LinkMbit", $fSaveLink)
+_Rate_ComputeExpected()
+
+; --- chart / reports ----------------------------------------------------
+_GDIPlus_Startup()
+_Chart_Init()
+_Out("Chart font: " & $g_sChartFont)
+_Check("PNG GUI size", _Chart_SavePng($g_sOutDir & "\chart_gui.png", 636, 620), True)
+_Check("PNG export size", _Chart_SavePng($g_sOutDir & "\chart_export.png", 980, 700), True)
+_RunSet("LinkMbit", 10000)
+_Rate_ComputeExpected()
+_Check("PNG bottleneck", _Chart_SavePng($g_sOutDir & "\chart_bottleneck.png", 636, 620), True)
+_RunSet("LinkMbit", 1000)
+_Rate_ComputeExpected()
+_Check("HTML report", _Report_SaveHtml($g_sOutDir & "\bericht.html", "1.0.0-test"), True)
+Global $hF = FileOpen($g_sOutDir & "\zusammenfassung.txt", $FO_OVERWRITE + $FO_UTF8)
+FileWrite($hF, _Report_SummaryText("1.0.0-test"))
+FileClose($hF)
+
+; empty chart (initial state)
+Global $aSaveRes = $g_aResults
+Global $mSaveRun = $g_mRun
+_Res_Clear()
+_RunReset()
+_Check("PNG empty", _Chart_SavePng($g_sOutDir & "\chart_empty.png", 636, 620), True)
+$g_aResults = $aSaveRes
+$g_mRun = $mSaveRun
+
+; measurement above 10 Gbit/s (scale up to 100 G) and without multi-gig lines
+_Res_Clear()
+_RunSet("LinkMbit", 25000)
+_Res_Add($KIND_NET, "Netzwerk Download (Gerät → dieser PC)", "Download (iperf3)", 21950, 0, 0, 0, -1, -1, 1, "Retransmits: 0", True, "", "")
+_CfgSet("General.ShowMultiGig", 0)
+_Rate_ComputeExpected()
+_Check("PNG 25G", _Chart_SavePng($g_sOutDir & "\chart_25g.png", 636, 620), True)
+_CfgSet("General.ShowMultiGig", 1)
+_CfgSet("General.ScaleMax", 5)
+$g_aResults = $aSaveRes
+_RunSet("LinkMbit", 1000)
+_Rate_ComputeExpected()
+_Check("PNG scale 100G", _Chart_SavePng($g_sOutDir & "\chart_scale100g.png", 636, 620), True)
+_CfgSet("General.ScaleMax", 0)
+_CfgSet("General.ShowMultiGig", 1)
+$g_aResults = $aSaveRes
+$g_mRun = $mSaveRun
+
+; report parameters only for the tools used (no iperf3 parameters for a share-only measurement)
+_Res_Clear()
+_Res_Add($KIND_DISK, "Freigabe: Sequenziell lesen (1M-Blöcke)", "Seq. Lesen (1M)", 111.6 * $MIBPS_TO_MBIT, 111.6, 71.6, 111.6, 10.2, 1024, $DT_SEQREAD, "", True, "", "diskspd -w0")
+Global $sRepDisk = $g_sOutDir & "\report_diskonly.html"
+_Check("HTML share only", _Report_SaveHtml($sRepDisk, "1.0.0-test"), True)
+Global $sRepTxt = FileRead($sRepDisk)
+_Check("Report without iperf3 parameters", StringInStr($sRepTxt, _TF("rep.param.iperf", 10, 2, 4, "TCP", 5201)) = 0 And StringInStr($sRepTxt, ">iperf3<") = 0, True)
+_Check("Report with DiskSpd parameters", StringInStr($sRepTxt, ">DiskSpd<") > 0, True)
+_Res_Clear()
+_Res_Add($KIND_NET, "Netzwerk Download (Gerät → dieser PC)", "Download", 0, 0, 0, 0, -1, -1, 1, "", False, "kein Server", "", $SKIP_NOSERVER)
+_Check("HTML iperf3 not measured", _Report_SaveHtml($sRepDisk, "1.0.0-test"), True)
+$sRepTxt = FileRead($sRepDisk)
+_Check("Report without parameters if iperf3 not measured", StringInStr($sRepTxt, ">iperf3<") = 0, True)
+$g_aResults = $aSaveRes
+
+; CSV export and re-import via the history
+Global $sCsv = $g_sOutDir & "\export.csv"
+FileDelete($sCsv)
+_Check("CSV write", _Hist_WriteCsv($sCsv, False), True)
+Global $sHistBak = _History_File()
+FileCopy($sCsv, $sHistBak, 1)
+Global $aH = _Hist_Load()
+_Check("CSV rows", UBound($aH), UBound($aSaveRes))
+_Check("CSV Mbit upload", _NumParse($aH[1][$H_MBIT]), 940.26)
+Global $bLoaded = _Hist_LoadRun($aH, "20261206101530")
+_Check("Run loaded", $bLoaded, True)
+_Check("Run results", UBound($g_aResults), UBound($aSaveRes))
+_Check("Run error state", $g_aResults[6][$R_OK], False)
+_Check("Run expectation", _Rate_Expected(), 1000)
+FileDelete($sHistBak)
+
+; --- target / address family----------------------------------------------
+_Check("Target host name", _Net_TargetKind("wnas"), 0)
+_Check("Target IPv4", _Net_TargetKind("192.168.118.118"), 4)
+_Check("Target IPv6", _Net_TargetKind("2001:db8::5"), 6)
+_Check("Target IPv6 brackets+zone", _Net_TargetKind("[fe80::1%12]"), 6)
+_Check("Target empty", _Net_TargetKind("  "), -1)
+_Check("Target from UNC", _Net_CleanTarget("\\wnas\swap"), "wnas")
+_Check("UNC-Host IPv6", _Net_UncHost("fe80::1%12"), "fe80--1s12.ipv6-literal.net")
+_Check("Path host name", _Net_SharePath("wnas", "swap"), "\\wnas\swap")
+_Check("Path IPv4", _Net_SharePath("192.168.118.118", "daten\test\"), "\\192.168.118.118\daten\test")
+_Check("Path IPv6", _Net_SharePath("2001:db8::5", "daten"), "\\2001-db8--5.ipv6-literal.net\daten")
+_Check("Path local", _Net_SharePath("wnas", "D:\Test\"), "D:\Test")
+Global $sSrvT = ""
+_Check("Share from UNC", _Net_ShareRel("\\wnas\swap\x", $sSrvT) & "|" & $sSrvT, "swap\x|wnas")
+_Check("Share relative", _Net_ShareRel("\swap\", $sSrvT) & "|" & $sSrvT, "swap|")
+_Check("Pass IPv4 address", _Runner_BuildPasses("10.1.2.3", "both") And UBound($g_aPass) = 1 And $g_aPass[0][1] = "10.1.2.3", True)
+; IPv6 for localhost depends on the system (Windows: ::1, Wine/containers often without IPv6)
+Global $aLoc = _Net_ResolveAll("localhost")
+If $aLoc[1] = "" Then
+    _Check("Pass IPv6 missing", _Runner_BuildPasses("localhost", "6"), False)
+Else
+    _Check("Pass IPv6 localhost", _Runner_BuildPasses("localhost", "6") And $g_aPass[0][1] = $aLoc[1] And $g_aPass[0][0] = "IPv6", True)
+EndIf
+_Check("Pass IPv4 localhost", _Runner_BuildPasses("localhost", "4") And $g_aPass[0][1] = "127.0.0.1" And $g_aPass[0][0] = "IPv4", True)
+_Check("Pass automatic", _Runner_BuildPasses("localhost", "auto") And $g_aPass[0][1] = "localhost" And $g_aPass[0][2] = "", True)
+_Check("Duration 2 passes", _Runner_Estimate(True, False, False, 2), 2 * _Runner_Estimate(True, False, False, 1))
+ReDim $g_aPass[0][3]
+
+; --- firewall helpers -----------------------------------------------------
+_Check("FW port range", _Fw_PortMatch("80, 5000-5300", 5201), True)
+_Check("FW port list", _Fw_PortMatch("80,443", 5201), False)
+_Check("FW port any", _Fw_PortMatch("*", 5201), True)
+_Check("FW profiles", _Fw_ProfileNames(6), "Privat, Öffentlich")
+
+; --- English ------------------------------------------------------------
+$g_aResults = $aSaveRes
+$g_mRun = $mSaveRun
+_Lang_Init("en")
+_Check("EN language active", _Lang_Code(), "en")
+Global $aMiss = _Lang_MissingKeys("en", "de")
+_Check("EN no missing keys", UBound($aMiss), 0)
+For $i = 0 To UBound($aMiss) - 1
+    _Out("   missing in en: " & $aMiss[$i])
+Next
+_Check("EN FmtNum", _FmtNum(1234567.891, 2), "1,234,567.89")
+_Check("EN FmtRate 2500", _FmtRate(2500), "2.5 Gbit/s")
+_Check("EN FmtTime", _FmtTime("2026-12-06 10:15:30"), "2026-12-06 10:15")
+_Check("EN level", _Rate_ClassText(940.26), "Gigabit Ethernet reached – 40 % of 2.5 Gbit/s")
+_Check("EN rating", _RateName($RATE_GOOD), "Good")
+_Check("EN profile", _Profile_Name("thorough"), "Thorough")
+_Check("EN source", _Rate_ExpSrcText(), "local adapter")
+_Check("EN placeholders", _TF("chart.expected", "1 Gbit/s", "preset", "940 Mbit/s"), "Expected: 1 Gbit/s (preset, net ≈ 940 Mbit/s)")
+_Check("EN PNG", _Chart_SavePng($g_sOutDir & "\chart_en.png", 636, 620), True)
+_Check("EN HTML report", _Report_SaveHtml($g_sOutDir & "\report_en.html", "1.0.0-test"), True)
+$hF = FileOpen($g_sOutDir & "\summary_en.txt", $FO_OVERWRITE + $FO_UTF8)
+FileWrite($hF, _Report_SummaryText("1.0.0-test"))
+FileClose($hF)
+_Check("Unknown key -> key", _T("gibt.es.nicht"), "gibt.es.nicht")
+; unknown code -> language of Windows (as with "auto"; English if Windows has no translation)
+_Check("Unknown language -> Windows language", _Lang_Init("xx"), _Lang_Detect())
+_Lang_Init("de")
+_Check("DE back", _FmtRate(2500), "2,5 Gbit/s")
+
+; --- all embedded languages ---------------------------------------------
+Global $aLangs = _Lang_List()
+_Check("Number of languages >= 7", UBound($aLangs) >= 7, True)
+For $iL = 0 To UBound($aLangs) - 1
+    Global $sLc = $aLangs[$iL][0]
+    _Lang_Init($sLc)
+    _Check($sLc & " active", _Lang_Code(), $sLc)
+    Global $aM = _Lang_MissingKeys($sLc, "de")
+    _Check($sLc & " complete", UBound($aM), 0)
+    For $j = 0 To UBound($aM) - 1
+        _Out("   missing in " & $sLc & ": " & $aM[$j])
+    Next
+    Global $aP = _Lang_PlaceholderErrors($sLc, "de")
+    _Check($sLc & " placeholders", UBound($aP), 0)
+    For $j = 0 To UBound($aP) - 1
+        _Out("   placeholders differ in " & $sLc & ": " & $aP[$j])
+    Next
+    If FileExists(@ScriptDir & "\..\lang\" & $sLc & ".lng") Then _
+            _Check($sLc & " embedded = lang\" & $sLc & ".lng (otherwise run _genlang.au3)", _Lang_EmbeddedDiff($sLc, @ScriptDir & "\..\lang\" & $sLc & ".lng"), 0)
+    _Check($sLc & " date format", StringLen(_FmtTime("2026-12-06 10:15:30")), 16)
+    _Check($sLc & " PNG", _Chart_SavePng($g_sOutDir & "\chart_" & $sLc & ".png", 636, 620), True)
+    _Check($sLc & " HTML", _Report_SaveHtml($g_sOutDir & "\report_" & $sLc & ".html", "1.0.0-test"), True)
+    _Out("   " & $sLc & ": " & _FmtNum(1234567.891, 2) & " · " & _FmtTime("2026-12-06 10:15:30") & " · " & _Rate_ClassText(940.26))
+Next
+_Lang_Init("fr")
+_Check("FR thousands", _FmtNum(1234567.891, 2), "1" & ChrW(160) & "234" & ChrW(160) & "567,89")
+_Lang_Init("nl")
+_Check("NL date", _FmtTime("2026-12-06 10:15:30"), "06-12-2026 10:15")
+_Lang_Init("de")
+Global $aIds[8][2] = [[0x0407, "de"], [0x0807, "de"], [0x0409, "en"], [0x040C, "fr"], [0x0C0A, "es"], [0x0410, "it"], [0x0415, "pl"], [0x0813, "nl"]]
+For $j = 0 To UBound($aIds) - 1
+    _Check("LANGID 0x" & Hex($aIds[$j][0], 4), _Lang_FromLangId($aIds[$j][0]), $aIds[$j][1])
+Next
+_Check("LANGID Russian -> en", _Lang_FromLangId(0x0419), "en")
+; --- changing the expectation afterwards re-rates the same results ---------
+_Res_Clear()
+_Res_Add($KIND_NET, "Netzwerk Upload (dieser PC → Gerät)", "Upload (iperf3)", 940.26, 0, 0, 3, -1, -1, 0, "", True, "", "iperf3")
+_RunSet("LinkMbit", 10000)
+_CfgSet("General.ExpectedLink", 1000)
+_Rate_ComputeExpected()
+_Check("Expectation 1 Gbit/s -> 99 %", Round(_Rate_Percent(940.26)), 99)
+_CfgSet("General.ExpectedLink", 10000)
+_Rate_ComputeExpected()
+_Check("Expectation then 10 Gbit/s -> 10 %", Round(_Rate_Percent(940.26)), 10)
+_CfgSet("General.ExpectedLink", 0)
+_Rate_ComputeExpected()
+_Check("Expectation then automatic = adapter", _Rate_Expected() & "|" & _RunGet("ExpectedSrc"), "10000|adapter")
+_CfgSet("General.ExpectedLink", 1000)
+
+; --- settings migration of older INI files ------------------------------
+Global $sIniSave = $g_sIniFile
+$g_sIniFile = $g_sOutDir & "\migrate_v2.ini"
+FileDelete($g_sIniFile)
+IniWrite($g_sIniFile, "General", "CfgVersion", "2")
+IniWrite($g_sIniFile, "General", "LastShare", "\\wnas\swap\test")
+IniWrite($g_sIniFile, "Rating", "TcpEfficiency", "94")
+IniWrite($g_sIniFile, "DiskSpd", "MapDrive", "1")
+_Cfg_Load()
+_Check("Migration TCP efficiency 95", _Cfg("Rating.TcpEfficiency"), "95")
+_Check("Migration target + share", _Cfg("General.LastHost") & "|" & _Cfg("General.LastShare"), "wnas|swap\test")
+_Check("Migration no drive letter", _Cfg("DiskSpd.MapDrive"), "0")
+_Check("Migration version", _Cfg("General.CfgVersion"), "5")
+$g_sIniFile = $sIniSave
+
+_GDIPlus_Shutdown()
+
+_Out("")
+_Out("RESULT: " & $g_iTestOk & " passed, " & $g_iFail & " failed")
+Global $hR = FileOpen($g_sOutDir & "\test_result.txt", $FO_OVERWRITE + $FO_UTF8)
+FileWrite($hR, $g_sResult)
+FileClose($hR)
+Exit $g_iFail
+
+; ---------------------------------------------------------------------------
+Func _ReadSample($sName)
+    Local $hS = FileOpen(@ScriptDir & "\samples\" & $sName, $FO_READ)
+    Local $s = FileRead($hS)
+    FileClose($hS)
+    Return $s
+EndFunc   ;==>_ReadSample
+
+Func _Check($sName, $vGot, $vExp)
+    If $vGot == $vExp Or (IsNumber($vGot) And IsNumber($vExp) And $vGot = $vExp) Or (IsBool($vExp) And $vGot = $vExp) Then
+        $g_iTestOk += 1
+        _Out("OK    " & $sName)
+    Else
+        $g_iFail += 1
+        _Out("FAILED " & $sName & @CRLF & "       expected: [" & $vExp & "]" & @CRLF & "       got:      [" & $vGot & "]")
+    EndIf
+EndFunc   ;==>_Check
+
+Func _Out($s)
+    $g_sResult &= $s & @CRLF
+    ConsoleWrite($s & @CRLF)
+EndFunc   ;==>_Out
